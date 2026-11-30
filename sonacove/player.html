@@ -1,0 +1,30 @@
+<!doctype html><html><head><meta charset="utf-8"><title>raw player</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#000}#editor_sdk{position:absolute;left:0;top:0;width:1px;height:1px;overflow:hidden}#show{position:absolute;inset:0}</style>
+</head><body><div id="editor_sdk"></div><div id="show"></div>
+<script src="../../../vendor/xregexp/xregexp-all-min.js"></script>
+<script src="../../../../sdkjs/common/AllFonts.js"></script>
+<script src="../../../../sdkjs/slide/sdk-all-min.js"></script>
+<script>
+if (/stage=A/.test(location.search)) { window.__ready = true; throw new Error('stage A'); }
+const q = new URLSearchParams(location.search), deck = q.get('deck') || 'deck';
+const api = window.api = new Asc.asc_docs_api({ 'id-view': 'editor_sdk', embedded: true, playerOnly: !/full=1/.test(location.search) });
+api.SetThemesPath('../../../../sdkjs/slide/themes/');
+if (!/full=1/.test(location.search)) api.SetDemonstrationModeOnly();
+api.asc_registerCallback('asc_onError', (id, level, d) => { console.log('asc_onError', id, level, d); window.__err = id; });
+api.asc_registerCallback('asc_onDocumentContentReady', () => { if (/low=0/.test(location.search)) api.asc_SetLowMemorySlideShow(false); api.ShowThumbnails && api.ShowThumbnails(false); window.__ready = true; });
+const di = new Asc.asc_CDocInfo();
+di.put_Id('raw-' + deck); di.put_Url(location.href); di.put_Title(deck + '.pptx'); di.put_Format('pptx'); di.put_Lang('en'); di.put_Mode('view');
+const ui = new Asc.asc_CUserInfo(); ui.put_Id('viewer'); ui.put_FullName('Viewer'); di.put_UserInfo(ui);
+di.put_Permissions({ edit: false, download: false, print: false });
+api.asc_setDocInfo(di);
+api.asc_setViewMode(true);
+(async () => {
+  if (/stage=B/.test(location.search)) { setTimeout(() => { window.__ready = true; }, 4000); return; }
+  const base = new URL('bin/' + deck + '/', location.href).href;
+  const media = (await (await fetch(base + 'media.txt')).text()).split('\n').filter(Boolean);
+  const urls = {}; for (const m of media) urls['media/' + m] = base + 'media/' + m;
+  const bin = new Uint8Array(await (await fetch(base + 'Editor.bin')).arrayBuffer());
+  api.asc_openDocumentFromBin(bin, urls);
+})();
+window.startShow = () => api.StartDemonstration('show', 0);
+</script></body></html>

@@ -301,8 +301,11 @@
 			this.bounds.reset(this.Width + 100.0, this.Height + 100.0, -100.0, -100.0);
 		}
 		var bChecked = false;
+		// A player never draws a master's placeholders (slides inherit their geometry and
+		// styles, not their laid-out prompt text) nor the layouts no slide uses.
+		var bPlayerOnly = !!(Asc.editor && Asc.editor.isOnlyDemonstration);
 		for (_shape_index = 0; _shape_index < _shape_count; ++_shape_index) {
-			if (!_shapes[_shape_index].isPlaceholder() || true) {
+			if (!bPlayerOnly || !_shapes[_shape_index].isPlaceholder()) {
 				_shapes[_shape_index].recalculate();
 				if (bRecalculateBounds) {
 					this.bounds.checkByOther(_shapes[_shape_index].bounds);
@@ -327,6 +330,9 @@
 		if (bRecalculateSlideLayouts || bRecalculateBackground || bRecalculateSpTree) {
 			for (_slideLayout_index = 0; _slideLayout_index < this.sldLayoutLst.length; _slideLayout_index++) {
 				let oLt = this.sldLayoutLst[_slideLayout_index];
+				if (bPlayerOnly && !oLt.isUsedBySlides()) {
+					continue;
+				}
 				if (!oLt.cSld.Bg) {
 					oLt.recalcInfo.recalculateBackground = true;
 					oLt.recalcInfo.recalculateSpTree = true;

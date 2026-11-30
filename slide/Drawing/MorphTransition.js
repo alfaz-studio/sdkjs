@@ -1215,6 +1215,18 @@
         if(!oTexture) {
             return;
         }
+        if(AscFormat.CAnimationDrawer.prototype.lowMemory) {
+            // Drawing the texture with the alpha gives the same pixels as copying it into a faded twin of the same size.
+            if(dAlpha <= 0) {
+                return;
+            }
+            const oCtx = oGraphics.m_oContext;
+            const dOldAlpha = oCtx.globalAlpha;
+            oCtx.globalAlpha = dOldAlpha * Math.min(1, dAlpha);
+            oTexture.drawWithoutSaveState(oGraphics, oTransform);
+            oCtx.globalAlpha = dOldAlpha;
+            return;
+        }
         const oFadeTexture = oTexture.createFadeIn(dAlpha);
         if(!oFadeTexture) {
             return;
@@ -1373,6 +1385,21 @@
 
         const nW = nR - nX;
         const nH = nB - nY;
+        // Two opaque slide backgrounds cross-fade the same in place (the second over the first at its alpha) as
+        // through a summed working canvas of slide size.
+        if(AscFormat.CAnimationDrawer.prototype.lowMemory && this.drawing1 instanceof CBackgroundWrapper &&
+            this.drawing2 instanceof CBackgroundWrapper && !oTextureData1.opacity && !oTextureData2.opacity) {
+            if(!oGraphics.GetIntegerGrid()) {
+                oGraphics.SetIntegerGrid(true);
+            }
+            const oMainCtx = oGraphics.m_oContext;
+            const dOldAlpha = oMainCtx.globalAlpha;
+            oMainCtx.drawImage(oTexture1.canvas, nX, nY, nW, nH);
+            oMainCtx.globalAlpha = dOldAlpha * dAlpha2;
+            oMainCtx.drawImage(oTexture2.canvas, nX, nY, nW, nH);
+            oMainCtx.globalAlpha = dOldAlpha;
+            return;
+        }
         if(!this.texture) {
             const nTextureWidth = Math.max(oTexture1.canvas.width, oTexture2.canvas.width);
             const nTextureHeight = Math.max(oTexture1.canvas.height, oTexture2.canvas.height);

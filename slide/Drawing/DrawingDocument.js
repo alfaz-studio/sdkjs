@@ -3270,13 +3270,38 @@ function CDrawingDocument()
 
 	this.CheckFontNeeds = function()
 	{
-		var map_keys = this.m_oWordControl.m_oLogicDocument.Document_Get_AllFontNames();
+		var oLogicDocument = this.m_oWordControl.m_oLogicDocument;
 		var dstfonts = [];
-		for (var i in map_keys)
+		var oFaces = null;
+		if (Asc.editor && Asc.editor.isViewMode && oLogicDocument.getViewerFonts)
 		{
-			dstfonts[dstfonts.length] = new AscFonts.CFont(i);
+			// A viewer loads only the faces its visible text resolves to, not every
+			// font the theme, masters and converter list in all four styles.
+			oFaces = oLogicDocument.getViewerFonts();
+			for (var sFace in oFaces)
+			{
+				dstfonts[dstfonts.length] = new AscFonts.CFont(sFace, "", 0, oFaces[sFace]);
+			}
 		}
+		else
+		{
+			var map_keys = oLogicDocument.Document_Get_AllFontNames();
+			for (var i in map_keys)
+			{
+				dstfonts[dstfonts.length] = new AscFonts.CFont(i);
+			}
+		}
+		var nViewerFaces = dstfonts.length;
         AscFonts.FontPickerByCharacter.extendFonts(dstfonts);
+		if (oFaces)
+		{
+			// Fallback fonts for missing glyphs: only the styles the text itself uses.
+			var nUsedStyles = 0;
+			for (var sUsed in oFaces)
+				nUsedStyles |= oFaces[sUsed];
+			for (var nFallback = nViewerFaces; nFallback < dstfonts.length; ++nFallback)
+				dstfonts[nFallback].NeedStyles = nUsedStyles || 1;
+		}
 		this.m_oWordControl.m_oLogicDocument.Fonts = dstfonts;
 		return;
 	};
@@ -3765,6 +3790,12 @@ function CSlideDrawer()
 	{
 		if (this.m_oWordControl.m_oApi.isReporterMode)
 			return;
+		// a player-only page never shows the editor view, so it keeps no editor-sized slide cache
+		if (this.m_oWordControl.m_oApi.isOnlyDemonstration)
+		{
+			this.IsRecalculateSlide = false;
+			return;
+		}
 
 		if (this.m_oWordControl.m_oApi.isSaveFonts_Images)
 		{

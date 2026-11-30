@@ -10811,6 +10811,14 @@
     }
 
     InitClass(CAnimTexture, CBaseAnimTexture, 0);
+    // The fade/morph working canvas is as big as the texture; free its pixels now rather than when V8 next collects.
+    CAnimTexture.prototype.beforeRelease = function () {
+        CBaseAnimTexture.prototype.beforeRelease.call(this);
+        if (this.effectTexture) {
+            this.effectTexture.beforeRelease();
+            this.effectTexture = null;
+        }
+    };
     CAnimTexture.prototype.checkScale = function (fScale) {
         if (!AscFormat.fApproxEqual(this.scale, fScale)) {
             return false;
@@ -12021,8 +12029,101 @@
         this.lastFrameSandwiches = this.sandwiches;
         this.collectSandwiches();
         if (this.checkNeedRedrawFrame()) {
+            this.pendingDirtyMM = this.lowMemory ? this.computeDirtyMM() : null;
             this.onRecalculateFrame();
+            this.pendingDirtyMM = null;
         }
+    };
+    // Partial redraw: only the area covered by objects whose animated state changed this frame, before and after the
+    // change, is cleared and redrawn; everything else stays on the canvas from the previous frame. Returns null when a
+    // full redraw is needed.
+    CAnimationDrawer.prototype.DIRTY_MARGIN_MM = 2;
+    CAnimationDrawer.prototype.getAnimatedBoundsMM = function (sId, bStatic) {
+        const oDrawing = AscCommon.g_oTableId.Get_ById(sId);
+        if (!oDrawing || !oDrawing.getBoundsByDrawing || !oDrawing.bounds) {
+            return null;
+        }
+        const oSandwich = bStatic ? null : this.sandwiches[sId];
+        // Called for every drawing on every redrawn frame: objects that do not move reuse one rect, so a playing GIF
+        // does not keep the heap churning.
+        if (!oSandwich || oSandwich.isOnlyVisibility(sId)) {
+            if (!this.staticBoundsMM) {
+                this.staticBoundsMM = {};
+            }
+            if (!(sId in this.staticBoundsMM)) {
+                this.staticBoundsMM[sId] = this.boundsToDirtyMM(oDrawing.getBoundsByDrawing(), null);
+            }
+            return this.staticBoundsMM[sId];
+        }
+        return this.boundsToDirtyMM(oDrawing.getBoundsByDrawing(), oSandwich.getTransform(oDrawing));
+    };
+    CAnimationDrawer.prototype.boundsToDirtyMM = function (oBounds, oTransform) {
+        let l = oBounds.l, t = oBounds.t, r = oBounds.r, b = oBounds.b;
+        if (oTransform) {
+            const aX = [0, oBounds.w, 0, oBounds.w], aY = [0, 0, oBounds.h, oBounds.h];
+            l = t = Infinity; r = b = -Infinity;
+            for (let i = 0; i < 4; i++) {
+                const x = oTransform.TransformPointX(aX[i], aY[i]), y = oTransform.TransformPointY(aX[i], aY[i]);
+                l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); b = Math.max(b, y);
+            }
+        }
+        if (!isFinite(l) || !isFinite(t) || !isFinite(r) || !isFinite(b)) {
+            return null;
+        }
+        const m = this.DIRTY_MARGIN_MM;
+        return {l: l - m, t: t - m, r: r + m, b: b + m};
+    };
+    CAnimationDrawer.prototype.computeDirtyMM = function () {
+        if (!this.prevBoundsMM) {
+            this.prevBoundsMM = {};
+        }
+        const aChanged = [];
+        for (let sId in this.sandwiches) {
+            if (!this.lastFrameSandwiches[sId] || !this.sandwiches[sId].isEqualResultAttributes(this.lastFrameSandwiches[sId])) {
+                aChanged.push(sId);
+            }
+        }
+        for (let sId in this.lastFrameSandwiches) {
+            if (!this.sandwiches[sId]) {
+                aChanged.push(sId);
+            }
+        }
+        let oDirty = null;
+        const fAdd = function (oRect) {
+            if (!oDirty) {
+                oDirty = {l: oRect.l, t: oRect.t, r: oRect.r, b: oRect.b};
+            } else {
+                oDirty.l = Math.min(oDirty.l, oRect.l); oDirty.t = Math.min(oDirty.t, oRect.t);
+                oDirty.r = Math.max(oDirty.r, oRect.r); oDirty.b = Math.max(oDirty.b, oRect.b);
+            }
+        };
+        for (let i = 0; i < aChanged.length; i++) {
+            const sId = aChanged[i];
+            const oCurrent = this.getAnimatedBoundsMM(sId);
+            if (!oCurrent) {
+                return null;
+            }
+            fAdd(oCurrent);
+            // before its first animated frame the object sat at its static position (or was hidden there)
+            const oPrevious = this.prevBoundsMM[sId] || this.getAnimatedBoundsMM(sId, true);
+            if (!oPrevious) {
+                return null;
+            }
+            fAdd(oPrevious);
+            this.prevBoundsMM[sId] = oCurrent;
+        }
+        return oDirty;
+    };
+    CAnimationDrawer.prototype.getDirtyBoundsForIds = function (aIds) {
+        let oDirty = null;
+        for (let i = 0; i < aIds.length; i++) {
+            const oRect = this.getAnimatedBoundsMM(aIds[i]);
+            if (!oRect) {
+                return null;
+            }
+            oDirty = oDirty ? {l: Math.min(oDirty.l, oRect.l), t: Math.min(oDirty.t, oRect.t), r: Math.max(oDirty.r, oRect.r), b: Math.max(oDirty.b, oRect.b)} : oRect;
+        }
+        return oDirty;
     };
     CAnimationDrawer.prototype.checkNeedRedrawFrame = function () {
         var sDrawingId;
@@ -12055,15 +12156,53 @@
         }
         var oGraphics = this.createGraphics(oCanvas, oRect);
         oGraphics.transitionBackgroundLayer = isBackgroundLayer;
-        oGraphics.m_oContext.clearRect(oRect.x, oRect.y, oRect.w, oRect.h);
+
+        // a partial frame is only valid on the canvas the previous full frame went to, at the same size and slide
+        const sFrameKey = oRect.x + "," + oRect.y + "," + oRect.w + "," + oRect.h + "," + oSlide.Get_Id();
+        let oDirty = null;
+        if (this.pendingDirtyMM && isBackgroundLayer === undefined && this.lastFullFrameCanvas === oCanvas && this.lastFullFrameKey === sFrameKey) {
+            const dW = this.getSlideWidth(), dH = this.getSlideHeight();
+            const l = Math.max(0, this.pendingDirtyMM.l), t = Math.max(0, this.pendingDirtyMM.t);
+            const r = Math.min(dW, this.pendingDirtyMM.r), b = Math.min(dH, this.pendingDirtyMM.b);
+            if (r <= l || b <= t) {
+                return;
+            }
+            // snap to whole pixels so the cleared area and the clip match exactly
+            const kx = oRect.w / dW, ky = oRect.h / dH;
+            const px = Math.floor(l * kx), py = Math.floor(t * ky), pr = Math.ceil(r * kx), pb = Math.ceil(b * ky);
+            oDirty = {px: px, py: py, pw: pr - px, ph: pb - py, l: px / kx, t: py / ky, r: pr / kx, b: pb / ky};
+        }
+        if (oDirty && this.gifTickIds && this.lowMemory) {
+            this.drawGifTick(oGraphics, oCanvas, oRect, oDirty, this.gifTickIds, sFrameKey, oSlide);
+            return;
+        }
+        if (this.gifBackground) {
+            this.gifBackground.valid = false;
+        }
+        if (oDirty) {
+            oGraphics.m_oContext.clearRect(oRect.x + oDirty.px, oRect.y + oDirty.py, oDirty.pw, oDirty.ph);
+        } else {
+            oGraphics.m_oContext.clearRect(oRect.x, oRect.y, oRect.w, oRect.h);
+            if (isBackgroundLayer === undefined) {
+                this.lastFullFrameCanvas = oCanvas;
+                this.lastFullFrameKey = sFrameKey;
+            }
+        }
 
         oGraphics.SaveGrState();
-        if (oRect.x !== 0 || oRect.y !== 0 ||
+        if (oDirty) {
+            oGraphics.AddClipRect(oDirty.l, oDirty.t, oDirty.r - oDirty.l, oDirty.b - oDirty.t);
+        } else if (oRect.x !== 0 || oRect.y !== 0 ||
             oRect.w !== oCanvas.width || oRect.h !== oCanvas.height) {
             oGraphics.AddClipRect(0, 0, this.getSlideWidth(), this.getSlideHeight());
         }
         oGraphics.animationDrawer = this;
-        oSlide.draw(oGraphics);
+        this.currentDirtyMM = oDirty;
+        try {
+            oSlide.draw(oGraphics);
+        } finally {
+            this.currentDirtyMM = null;
+        }
         oGraphics.RestoreGrState();
 
 				if (isBackgroundLayer === undefined) {
@@ -12073,6 +12212,75 @@
 						oDemonstrationManager.CheckAnnotationsInternal(oGraphics, oSlide);
 					}
 				}
+    };
+    // A GIF frame on top of the slide: what lies under the GIFs is drawn once and kept, and each later frame puts that
+    // back and draws only the GIFs, instead of redrawing every object under them 25 times a second.
+    CAnimationDrawer.prototype.drawGifTick = function (oGraphics, oCanvas, oRect, oDirty, aGifIds, sFrameKey, oSlide) {
+        const oCtx = oGraphics.m_oContext;
+        const x = oRect.x + oDirty.px, y = oRect.y + oDirty.py, w = oDirty.pw, h = oDirty.ph;
+        const sKey = sFrameKey + "|" + x + "," + y + "," + w + "," + h + "|" + aGifIds.join(",");
+        let oCache = this.gifBackground;
+        oCtx.clearRect(x, y, w, h);
+        if (oCache && oCache.valid && oCache.key === sKey) {
+            oCtx.drawImage(oCache.canvas, 0, 0, w, h, x, y, w, h);
+        } else {
+            const oSkip = {};
+            for (let i = 0; i < aGifIds.length; i++) {
+                oSkip[aGifIds[i]] = true;
+            }
+            oGraphics.SaveGrState();
+            oGraphics.AddClipRect(oDirty.l, oDirty.t, oDirty.r - oDirty.l, oDirty.b - oDirty.t);
+            oGraphics.animationDrawer = this;
+            this.currentDirtyMM = oDirty;
+            this.skipDrawingIds = oSkip;
+            try {
+                oSlide.draw(oGraphics);
+            } finally {
+                this.currentDirtyMM = null;
+                this.skipDrawingIds = null;
+            }
+            oGraphics.RestoreGrState();
+            if (!oCache) {
+                oCache = this.gifBackground = {canvas: document.createElement("canvas"), key: null, valid: false};
+            }
+            if (oCache.canvas.width !== w || oCache.canvas.height !== h) {
+                oCache.canvas.width = w;
+                oCache.canvas.height = h;
+            } else {
+                oCache.canvas.getContext("2d").clearRect(0, 0, w, h);
+            }
+            oCache.canvas.getContext("2d").drawImage(oCanvas, x, y, w, h, 0, 0, w, h);
+            oCache.key = sKey;
+            oCache.valid = true;
+        }
+        oGraphics.SaveGrState();
+        oGraphics.AddClipRect(oDirty.l, oDirty.t, oDirty.r - oDirty.l, oDirty.b - oDirty.t);
+        for (let i = 0; i < aGifIds.length; i++) {
+            const oDrawing = AscCommon.g_oTableId.Get_ById(aGifIds[i]);
+            if (oDrawing && this.isShownNow(aGifIds[i])) {
+                this.drawDirect(oGraphics, oDrawing, false);
+            }
+        }
+        oGraphics.RestoreGrState();
+        const oDemonstrationManager = oSlide.getDrawingDocument().m_oWordControl.DemonstrationManager;
+        if (oDemonstrationManager) {
+            oDemonstrationManager.CheckWatermarkInternal(oCtx, oRect);
+            oDemonstrationManager.CheckAnnotationsInternal(oGraphics, oSlide);
+        }
+    };
+    CAnimationDrawer.prototype.releaseGifBackground = function () {
+        if (this.gifBackground) {
+            this.gifBackground.canvas.width = 0;
+            this.gifBackground.canvas.height = 0;
+            this.gifBackground = null;
+        }
+    };
+    // Shown at this moment: an exit effect hides a drawing the static check below still thinks visible.
+    CAnimationDrawer.prototype.isShownNow = function (sId) {
+        const oSandwich = this.getSandwich(sId);
+        const oAttributes = oSandwich && oSandwich.getAttributesMap(sId);
+        const sVisibility = oAttributes && oAttributes["style.visibility"];
+        return sVisibility ? sVisibility !== "hidden" : !this.isDrawingHidden(sId);
     };
     CAnimationDrawer.prototype.isDrawingVisible = function(sDrawingId, oSandwich) {
         oSandwich = oSandwich || this.getSandwich(sDrawingId);
@@ -12086,7 +12294,66 @@
 	CAnimationDrawer.prototype.getDrawingTextCache = function(sDrawingId) {
 		return this.docStructureByDrawing[sDrawingId];
 	};
+	// When true, objects that are not moving, fading, scaling, recoloring or using a wipe-style effect are drawn straight onto
+	// the slide instead of through a cached per-object canvas; that cache costs width*height*4 bytes per object.
+	CAnimationDrawer.prototype.lowMemory = true;
+	CAnimationDrawer.prototype.drawDirect = function(oGraphics, oDrawing, bSkipDrawTxBody) {
+		const oDrawer = oGraphics.animationDrawer;
+		const oTxBody = oDrawing.txBody;
+		oGraphics.animationDrawer = null;
+		// an empty text body draws nothing but still runs the whole paragraph layout, allocating on every frame
+		const oContent = oTxBody && oDrawing.getDocContent && oDrawing.getDocContent();
+		if (bSkipDrawTxBody || (oContent && oContent.Is_Empty())) {
+			oDrawing.txBody = null;
+		}
+		try {
+			oDrawing.draw(oGraphics);
+		} finally {
+			oDrawing.txBody = oTxBody;
+			oGraphics.animationDrawer = oDrawer;
+		}
+	};
+	// Text, tables, charts and SmartArt are slow to draw and allocate heavily on every draw, but their textures are
+	// usually small; pictures and plain shapes are cheap to draw and their textures are large. Only the former are cached.
+	CAnimationDrawer.prototype.isWorthTexture = function(oDrawing) {
+		if (!this.worthTextureCache) {
+			this.worthTextureCache = {};
+		}
+		const sId = oDrawing.GetId();
+		if (this.worthTextureCache[sId] !== undefined) {
+			return this.worthTextureCache[sId];
+		}
+		let bWorth = false;
+		const fCheck = function(oSp) {
+			if (bWorth || !oSp) {
+				return;
+			}
+			if (oSp.spTree) {
+				for (let i = 0; i < oSp.spTree.length; i++) {
+					fCheck(oSp.spTree[i]);
+				}
+				return;
+			}
+			if (oSp.isImage && oSp.isImage()) {
+				return;
+			}
+			if (oSp.isShape && oSp.isShape()) {
+				const oContent = oSp.getDocContent && oSp.getDocContent();
+				bWorth = !!(oContent && !oContent.Is_Empty());
+				return;
+			}
+			bWorth = true;
+		};
+		fCheck(oDrawing);
+		this.worthTextureCache[sId] = bWorth;
+		return bWorth;
+	};
 	CAnimationDrawer.prototype.drawDrawingWithoutAnimation = function(oGraphics, oDrawing, nScale, bSkipDrawTxBody) {
+		if (this.lowMemory && !this.isWorthTexture(oDrawing)) {
+			this.texturesCache.removeTexture(oDrawing.GetId());
+			this.drawDirect(oGraphics, oDrawing, bSkipDrawTxBody);
+			return;
+		}
 		const oTexture = this.texturesCache.checkTexture(oDrawing, nScale, undefined, undefined, undefined, bSkipDrawTxBody);
 		if (oTexture) {
 			oTexture.draw(oGraphics);
@@ -12117,6 +12384,16 @@
 	};
 	CAnimationDrawer.prototype.drawObject = function (oDrawing, oGraphics) {
 		const sDrawingId = oDrawing.Get_Id();
+		if (this.skipDrawingIds && this.skipDrawingIds[sDrawingId]) {
+			return;
+		}
+		if (this.currentDirtyMM) {
+			const oBounds = this.getAnimatedBoundsMM(sDrawingId);
+			const oDirty = this.currentDirtyMM;
+			if (oBounds && (oBounds.r < oDirty.l || oBounds.l > oDirty.r || oBounds.b < oDirty.t || oBounds.t > oDirty.b)) {
+				return;
+			}
+		}
 		const oSandwich = this.getSandwich(sDrawingId);
 		const dScale = oGraphics.m_oCoordTransform.sx;
 		const bSkipDrawTxBody = !!this.docStructureByDrawing[sDrawingId];
@@ -12491,6 +12768,9 @@
         }
         var bAdded = this.eventsProcessor.addEvent(oExternalEvent);
         if (bAdded) {
+            if (!this.isApplyingRemote && Asc.editor && Asc.editor.isSlideShowSyncEnabled) {
+                Asc.editor.sendEvent("asc_onSlideShowAnimEvent", oExternalEvent.type, oExternalEvent.target);
+            }
             if (window["AscUserTest"]) {
                 Asc.editor.sendEvent("asc_onAnimExternalEvent", this, oExternalEvent.type, oExternalEvent.target);
             }
@@ -12509,6 +12789,9 @@
     };
     CAnimationPlayer.prototype.onSpClick = function (oSp) {
         if (!oSp) {
+            return false;
+        }
+        if (this.isHiddenByAnimation(oSp.Get_Id())) {
             return false;
         }
         if (window["AscUserTest"]) {
@@ -12593,6 +12876,18 @@
     CAnimationPlayer.prototype.isDrawingHidden = function (sId) {
         return this.animationDrawer.isDrawingHidden(sId);
     };
+    CAnimationPlayer.prototype.applyRemoteEvent = function (nType, sTarget, bInstant) {
+        this.isApplyingRemote = true;
+        const bAdded = this.addExternalEvent(new CExternalEvent(this.eventsProcessor, nType, sTarget || null));
+        this.isApplyingRemote = false;
+        if (bAdded && bInstant) {
+            for (let nTick = 0; nTick < 20; ++nTick) {
+                this.timer.elapsed += 1000000;
+                this.onFrame();
+            }
+        }
+        return bAdded;
+    };
     CAnimationPlayer.prototype.goToEnd = function () {
         this.start();
         let nCount = 0;
@@ -12613,6 +12908,13 @@
         return this.animationDrawer.getDrawingParams(sId, bMorph);
     };
 
+    // isDrawingVisible only knows whether a shape starts hidden; an exit effect
+    // leaves its result in the sandwich's animated attributes instead.
+    CAnimationPlayer.prototype.isHiddenByAnimation = function(sDrawingId) {
+        const oSandwich = this.animationDrawer.getSandwich(sDrawingId);
+        const oAttributes = oSandwich && oSandwich.getAttributesMap(sDrawingId);
+        return !!oAttributes && oAttributes["style.visibility"] === "hidden";
+    };
     CAnimationPlayer.prototype.isDrawingVisible = function(sDrawingId) {
         return this.animationDrawer.isDrawingVisible(sDrawingId);
     };
@@ -13071,6 +13373,15 @@
 				if (!oDrawer.isDrawingVisible(sDrawingId, this)) {
 					return true;
 				}
+				// Shapes set their own alpha while drawing, so a fade still goes through a texture.
+				if (oDrawer.lowMemory && this.isOnlyVisibility(sDrawingId) && !oDrawer.isWorthTexture(oObjectToDraw)) {
+					oTextureCache.removeTexture(sDrawingId);
+					// the drawer's check above only knows the initial state; an exit effect hides through the sandwich
+					if (this.isDrawingVisible(sDrawingId)) {
+						oDrawer.drawDirect(oGraphics, oObjectToDraw, bSkipDrawTxBody);
+					}
+					return true;
+				}
 				const oTextureData = this.getTextureData(oObjectToDraw, oTextureCache, dScale, bSkipDrawTxBody);
 				if(!oTextureData) {
 					return true;
@@ -13192,6 +13503,15 @@
             AscCommon.global_MatrixTransformer.TranslateAppend(oTransform, fCenterX, fCenterY);
         }
         return oTransform;
+    };
+    CAnimSandwich.prototype.isOnlyVisibility = function(sDrawingId) {
+        const oAttributesMap = this.getAttributesMap(sDrawingId);
+        for (let sKey in oAttributesMap) {
+            if (sKey !== "style.visibility") {
+                return false;
+            }
+        }
+        return true;
     };
     CAnimSandwich.prototype.isDrawingVisible = function(sDrawingId) {
         let oAttributesMap = this.getAttributesMap(sDrawingId);
@@ -15234,4 +15554,5 @@
     window['AscFormat'].ParaBuildType_cust = ParaBuildType_cust;
     window['AscFormat'].ParaBuildType_p = ParaBuildType_p;
     window['AscFormat'].ParaBuildType_whole = ParaBuildType_whole;
+    window['AscFormat'].CAnimationDrawer = CAnimationDrawer;
 }(window))

@@ -331,7 +331,7 @@
 
 		this.EndShowMessage = undefined;
 
-		this.isOnlyDemonstration = false;
+		this.isOnlyDemonstration = !!(config && config['playerOnly']);
 
 		this.mouseMode = "select";
 
@@ -8143,6 +8143,22 @@ background-repeat: no-repeat;\
 			this.sendToReporter("{ \"main_command\" : true, \"prev\" : true }");
 	};
 
+	// Class sync: when enabled, every input the slideshow accepts (a click step or a
+	// trigger on a shape) is reported as asc_onSlideShowAnimEvent(type, shapeId), and
+	// the same pair can be applied to another viewer, instantly when catching up.
+	asc_docs_api.prototype.asc_SlideShowSetSync = function(isEnabled)
+	{
+		this.isSlideShowSyncEnabled = !!isEnabled;
+	};
+	asc_docs_api.prototype.asc_SetLowMemorySlideShow = function(isEnabled) {
+		AscFormat.CAnimationDrawer.prototype.lowMemory = !!isEnabled;
+	};
+	asc_docs_api.prototype.asc_SlideShowApplyEvent = function(type, shapeId, isInstant)
+	{
+		const oManager = this.WordControl && this.WordControl.DemonstrationManager;
+		const oPlayer = oManager && oManager.GetCurrentAnimPlayer();
+		return !!oPlayer && oPlayer.applyRemoteEvent(type, shapeId, !!isInstant);
+	};
 	asc_docs_api.prototype.DemonstrationGoToSlide = function(slideNum)
 	{
 		this.WordControl.DemonstrationManager.GoToSlide(slideNum);
@@ -10178,6 +10194,9 @@ background-repeat: no-repeat;\
 	asc_docs_api.prototype['DemonstrationNextSlide']              = asc_docs_api.prototype.DemonstrationNextSlide;
 	asc_docs_api.prototype['DemonstrationPrevSlide']              = asc_docs_api.prototype.DemonstrationPrevSlide;
 	asc_docs_api.prototype['DemonstrationGoToSlide']              = asc_docs_api.prototype.DemonstrationGoToSlide;
+	asc_docs_api.prototype['asc_SlideShowSetSync']                = asc_docs_api.prototype.asc_SlideShowSetSync;
+	asc_docs_api.prototype['asc_SlideShowApplyEvent']             = asc_docs_api.prototype.asc_SlideShowApplyEvent;
+	asc_docs_api.prototype['asc_SetLowMemorySlideShow']           = asc_docs_api.prototype.asc_SetLowMemorySlideShow;
 	asc_docs_api.prototype['sendFromReporter']              	  = asc_docs_api.prototype.sendFromReporter;
 	asc_docs_api.prototype['SetDemonstrationModeOnly']            = asc_docs_api.prototype.SetDemonstrationModeOnly;
 	asc_docs_api.prototype['ApplySlideTransition']                = asc_docs_api.prototype.ApplySlideTransition;

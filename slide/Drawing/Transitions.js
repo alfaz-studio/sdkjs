@@ -2749,6 +2749,14 @@ function CTransitionAnimation(htmlpage)
 			const oSlide1 = oPr.Slides[nSlide1];
 			const oSlide2 = oPr.Slides[nSlide2];
 			oThis.Morph = new AscCommonSlide.CSlideMorphEffect(oSlide1, oSlide2, oThis.Param)
+			// Morph draws both slides' objects itself and needs only the slide numbers from here on; the two
+			// slide-sized pictures rendered for the transition would sit unused until it ends.
+			if (AscFormat.CAnimationDrawer.prototype.lowMemory && oThis.DemonstrationObject && oThis.DemonstrationObject.ReleaseSlideCache)
+			{
+				oThis.DemonstrationObject.ReleaseSlideCache();
+				oThis.CacheImage1.SlideNum = nSlide1;
+				oThis.CacheImage2.SlideNum = nSlide2;
+			}
 		}
         let oCanvas;
         if(oThis.DemonstrationObject)
@@ -3095,6 +3103,7 @@ function CGIFTimer(demoManager)
     this.timerId = null;
 
     this.gifPlayers = [];
+    this.gifShares = {};
 }
 
 CGIFTimer.prototype.start = function()
@@ -3113,26 +3122,147 @@ CGIFTimer.prototype.end = function()
         this.timerId = null;
     }
 };
+CGIFTimer.prototype.isOwnerHidden = function(animPlayer, owner)
+{
+    if (!animPlayer || !owner)
+        return false;
+    for (let drawing = owner; drawing; drawing = drawing.group)
+    {
+        if (!animPlayer.animationDrawer.isDrawingVisible(drawing.Get_Id()))
+            return true;
+    }
+    return false;
+};
+CGIFTimer.prototype.isShareHidden = function(animPlayer, share)
+{
+    for (let i = 0; i < share.owners.length; i++)
+    {
+        if (!this.isOwnerHidden(animPlayer, share.owners[i]))
+            return false;
+    }
+    return true;
+};
 CGIFTimer.prototype.onTick = function()
 {
     if (this.gifPlayers.length > 0)
     {
-        let redraw = false;
+        let animPlayer = this.demoManager.GetCurrentAnimPlayer();
+        let changed = [];
         for (let i = 0; i < this.gifPlayers.length; i++)
         {
-            if (this.gifPlayers[i].onTick())
-                redraw = true;
-        }
-        if (redraw)
-        {
-            let player = this.demoManager.GetCurrentAnimPlayer();
-            if (player) {
-                player.animationDrawer.clearTextureCache();
-                this.demoManager.OnRecalculateAnimationFrame(player);
+            let gifPlayer = this.gifPlayers[i];
+            // A hidden GIF is not decoded; it starts from its first frame when an animation shows it.
+            if (this.isShareHidden(animPlayer, gifPlayer.share))
+            {
+                gifPlayer.pause();
+                continue;
             }
+            let updated = false;
+            if (!gifPlayer.isStarted())
+            {
+                gifPlayer.start();
+                updated = gifPlayer.isStarted();
+            }
+            else
+                updated = gifPlayer.onTick();
+            if (updated)
+            {
+                let fills = gifPlayer.share.fills;
+                for (let j = 1; j < fills.length; j++)
+                    fills[j].canvas = fills[0].canvas;
+                changed.push(gifPlayer);
+            }
+        }
+        if (changed.length > 0 && animPlayer)
+        {
+            let drawer = animPlayer.animationDrawer;
+            let ownerIds = [];
+            for (let i = 0; i < changed.length; i++)
+            {
+                drawer.clearImageCache(changed[i].imageSrc);
+                let owners = changed[i].share.owners;
+                for (let j = 0; j < owners.length; j++)
+                {
+                    if (!owners[j])
+                    {
+                        ownerIds = null;
+                        break;
+                    }
+                    for (let drawing = owners[j]; drawing; drawing = drawing.group)
+                        ownerIds && ownerIds.push(drawing.Get_Id());
+                }
+                if (!ownerIds)
+                    break;
+            }
+            const tickIds = (drawer.lowMemory && ownerIds) ? this.getGifTickIds(drawer) : null;
+            if (tickIds)
+                ownerIds = tickIds;
+            drawer.pendingDirtyMM = (drawer.lowMemory && ownerIds) ? drawer.getDirtyBoundsForIds(ownerIds) : null;
+            drawer.gifTickIds = drawer.pendingDirtyMM ? tickIds : null;
+            this.lastDrawer = drawer;
+            this.demoManager.OnRecalculateAnimationFrame(animPlayer);
+            drawer.pendingDirtyMM = null;
+            drawer.gifTickIds = null;
         }
         this.start();
     }
+};
+// Every GIF on the slide, in drawing order, when each one sits straight on the slide with nothing drawn above it and
+// its animation, if any, only shows or hides it: then a GIF frame can be put on a kept copy of what lies beneath.
+CGIFTimer.prototype.getGifTickIds = function(drawer)
+{
+    const spTree = this.slide && this.slide.cSld && this.slide.cSld.spTree;
+    if (!spTree)
+        return null;
+    const key = this.slide.Get_Id() + ":" + this.gifPlayers.length;
+    if (this.topGifKey !== key)
+    {
+        this.topGifKey = key;
+        this.topGifIds = null;
+        const owners = [];
+        let eligible = true;
+        for (let i = 0; i < this.gifPlayers.length && eligible; i++)
+        {
+            const shareOwners = this.gifPlayers[i].share.owners;
+            for (let j = 0; j < shareOwners.length && eligible; j++)
+            {
+                const owner = shareOwners[j];
+                eligible = !!owner && !owner.group && spTree.indexOf(owner) !== -1;
+                if (eligible && owners.indexOf(owner) === -1)
+                    owners.push(owner);
+            }
+        }
+        const intersects = function(a, b)
+        {
+            return !(a.r < b.l || a.l > b.r || a.b < b.t || a.t > b.b);
+        };
+        for (let i = 0; i < owners.length && eligible; i++)
+        {
+            const bounds = drawer.getAnimatedBoundsMM(owners[i].Get_Id(), true);
+            eligible = !!bounds;
+            for (let k = spTree.indexOf(owners[i]) + 1; k < spTree.length && eligible; k++)
+            {
+                if (owners.indexOf(spTree[k]) !== -1)
+                    continue;
+                const above = drawer.getAnimatedBoundsMM(spTree[k].Get_Id(), true);
+                eligible = !!above && !intersects(bounds, above);
+            }
+        }
+        if (eligible && owners.length)
+        {
+            owners.sort(function(a, b) { return spTree.indexOf(a) - spTree.indexOf(b); });
+            this.topGifIds = owners.map(function(owner) { return owner.Get_Id(); });
+        }
+    }
+    if (!this.topGifIds)
+        return null;
+    for (let i = 0; i < this.topGifIds.length; i++)
+    {
+        const sandwich = drawer.getSandwich(this.topGifIds[i]);
+        if (sandwich && !sandwich.isOnlyVisibility(this.topGifIds[i]))
+            return null;
+    }
+    return this.topGifIds;
 };
 CGIFTimer.prototype.onStartSlide = function(slide)
 {
@@ -3153,7 +3283,7 @@ CGIFTimer.prototype.onStartSlide = function(slide)
     for (let i = 0; i < slideObjects.length; i++) {
         let slideObject = slideObjects[i];
         let fCheckFunction = function(sp) {
-            this_.checkBlipFill(sp.blipFill);
+            this_.checkBlipFill(sp.blipFill, sp);
             if (sp.spTree) {
                 for (let spIdx = 0; spIdx < sp.spTree.length; spIdx++) {
                     fCheckFunction(sp.spTree[spIdx]);
@@ -3162,53 +3292,102 @@ CGIFTimer.prototype.onStartSlide = function(slide)
         };
         slideObject.cSld.forEachSp(fCheckFunction);
     }
-    if (this.gifPlayers.length > 0) {
-        this.start();
-    }
 };
 
-CGIFTimer.prototype.checkBlipFill = function(fill)
+// Until its first frame is decoded a GIF draws as nothing rather than as the GIF file itself: drawing the file
+// would make the browser decode and cache a full-size copy that the animation never uses again.
+CGIFTimer.prototype.setPlaceholder = function(fill)
+{
+    if (!AscFormat.CAnimationDrawer.prototype.lowMemory || fill.canvas)
+        return;
+    if (!CGIFTimer.placeholder)
+    {
+        CGIFTimer.placeholder = document.createElement("canvas");
+        CGIFTimer.placeholder.width = 1;
+        CGIFTimer.placeholder.height = 1;
+    }
+    fill.canvas = CGIFTimer.placeholder;
+};
+CGIFTimer.prototype.checkBlipFill = function(fill, owner)
 {
     if(!fill || !(fill instanceof AscFormat.CBlipFill)) return;
     let imageUrl = fill.RasterImageId;
     if (!imageUrl) return;
+    // Only GIFs animate; anything else would be downloaded a second time and kept as bytes for nothing.
+    if (!/\.gif(\?|#|$)/i.test(imageUrl)) return;
 
+    // Every placement of the same GIF shows the same frames, so one decoder and one canvas serve them all.
+    let share = this.gifShares[imageUrl];
+    if (share)
+    {
+        this.setPlaceholder(fill);
+        share.fills.push(fill);
+        share.owners.push(owner || null);
+        return;
+    }
+    share = this.gifShares[imageUrl] = {fills: [fill], owners: [owner || null]};
+    this.setPlaceholder(fill);
+
+    let this_ = this;
+    let addPlayer = function(data)
+    {
+        let player = new AscCommon.GIFPlayer(data, new AscCommon.GIFAdapter(fill));
+        if (!player.gifData.isValid)
+        {
+            this_.clearPlaceholders(share);
+            return;
+        }
+        player.share = share;
+        player.imageSrc = AscCommon.getFullImageSrc2(imageUrl);
+        this_.gifPlayers.push(player);
+        if (this_.gifPlayers.length === 1)
+            this_.start();
+    };
     if (this.demoManager.GifData[imageUrl])
     {
-        let data = this.demoManager.GifData[imageUrl];
-        let adapter = new AscCommon.GIFAdapter(fill);
-        let player = new AscCommon.GIFPlayer(data, adapter);
-        player.start();
-        this.gifPlayers.push(player);
+        addPlayer(this.demoManager.GifData[imageUrl]);
     }
     else
     {
-        let this_ = this;
         let currentSlide = this.slide;
         this.demoManager.loadGIF(imageUrl, function(data)
         {
             if (data && this_.slide === currentSlide)
-            {
-                let adapter = new AscCommon.GIFAdapter(fill);
-                let player = new AscCommon.GIFPlayer(data, adapter);
-                player.start();
-                this_.gifPlayers.push(player);
-                if (this_.gifPlayers.length === 1)
-                {
-                    this_.start();
-                }
-            }
+                addPlayer(data);
+            else
+                this_.clearPlaceholders(share);
         });
+    }
+};
+CGIFTimer.prototype.clearPlaceholders = function(share)
+{
+    for (let i = 0; i < share.fills.length; i++)
+    {
+        if (share.fills[i].canvas === CGIFTimer.placeholder)
+            share.fills[i].canvas = null;
     }
 };
 CGIFTimer.prototype.onEndSlide = function()
 {
     this.slide = null;
+    this.topGifKey = null;
+    this.topGifIds = null;
+    if (this.lastDrawer)
+    {
+        this.lastDrawer.releaseGifBackground();
+        this.lastDrawer = null;
+    }
+    for (let url in this.gifShares)
+        this.clearPlaceholders(this.gifShares[url]);
     for (let i = 0; i < this.gifPlayers.length; i++)
     {
+        let fills = this.gifPlayers[i].share.fills;
         this.gifPlayers[i].stop();
+        for (let j = 1; j < fills.length; j++)
+            fills[j].canvas = null;
     }
     this.gifPlayers.length = 0;
+    this.gifShares = {};
     this.end();
 };
 
@@ -3359,6 +3538,26 @@ function CDemonstrationManager(htmlpage)
         return this.Transition.GetSlide(nIdx);
     };
 
+    // The painted slide is already on the main canvas and the animation player redraws from the document,
+    // so the cached copies (one or two slide-sized canvases) are only needed during a transition.
+    this.ReleaseSlideCache = function()
+    {
+        for (let i = 0; i < 2; i++)
+        {
+            if (this.SlideImages[i])
+                this.CacheImagesManager.UnLock(this.SlideImages[i].Image);
+            this.SlideImages[i] = null;
+            this.SlideIndexes[i] = -1;
+        }
+        this.Transition.CacheImage1.Clear();
+        this.Transition.CacheImage2.Clear();
+        this.CacheImagesManager.FreeUnlocked();
+        if (this.Overlay && !this.Transition.TimerId && (this.Overlay.width !== 1 || this.Overlay.height !== 1))
+        {
+            this.Overlay.width = 1;
+            this.Overlay.height = 1;
+        }
+    };
     this.PrepareSlide = function()
     {
         if (this.SlideNum < 0 || this.SlideNum >= this.GetSlidesCount())
@@ -3770,6 +3969,11 @@ function CDemonstrationManager(htmlpage)
 
             this.DemonstrationDiv.appendChild(oThis.Overlay);
         }
+        if (oThis.Overlay.width !== oThis.Canvas.width || oThis.Overlay.height !== oThis.Canvas.height)
+        {
+            oThis.Overlay.width = oThis.Canvas.width;
+            oThis.Overlay.height = oThis.Canvas.height;
+        }
 
         let oTypeAndOption = _transition.getTypeAndOption();
         oThis.Transition.Type = oTypeAndOption.Type;
@@ -3881,6 +4085,8 @@ function CDemonstrationManager(htmlpage)
 
             oThis.CheckWatermark(oThis.Transition);
         }
+        if (AscFormat.CAnimationDrawer.prototype.lowMemory)
+            oThis.ReleaseSlideCache();
 
 
 

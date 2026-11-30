@@ -64,6 +64,22 @@ CCacheManager.prototype.CheckImagesForNeed = function()
 	}
 };
 
+CCacheManager.prototype.FreeUnlocked = function()
+{
+	for (var i = 0; i < this.arrayCount; ++i)
+	{
+		if (this.arrayImages[i].image_locked == 0)
+		{
+			this.arrayImages[i].image.width = 0;
+			this.arrayImages[i].image.height = 0;
+			delete this.arrayImages[i].image;
+			this.arrayImages.splice(i, 1);
+			--i;
+			--this.arrayCount;
+		}
+	}
+};
+
 CCacheManager.prototype.UnLock = function(_cache_image)
 {
 	if (null == _cache_image)

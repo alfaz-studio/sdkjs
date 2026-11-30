@@ -4815,6 +4815,10 @@
 		this.editorPage.m_oApi.sendEvent("asc_onUpdateLayout", result);
 	};
 	CPreviewsGenerator.prototype.update = function (isForceSendLayouts, isForceSendThemes) {
+		// Layout and theme pictures feed the editor's menus; a player has none.
+		if (this.editorPage.m_oApi && this.editorPage.m_oApi.isOnlyDemonstration) {
+			return;
+		}
 		this.Begin(isForceSendLayouts, isForceSendThemes);
 	};
 	CPreviewsGenerator.prototype.OnBegin = function (isForceSendLayouts, isForceSendThemes) {

@@ -659,7 +659,7 @@
 			this.recalculateSpTree();
 			this.recalcInfo.recalculateSpTree = false;
 		}
-		if (!this.isSkipNotesRecalculate) {
+		if (!this.isSkipNotesRecalculate && !(Asc.editor && Asc.editor.isOnlyDemonstration)) {
 			const viewManager = this.presentation && this.presentation.getViewManager();
 			if (viewManager) {
 				viewManager.recalculateNotesShapeOnSlide(this);

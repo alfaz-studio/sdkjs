@@ -464,7 +464,11 @@
 			this.bounds.reset(this.Width + 100.0, this.Height + 100.0, -100.0, -100.0);
 		}
 		var bChecked = false;
+		var bPlayerOnly = !!(Asc.editor && Asc.editor.isOnlyDemonstration);
 		for (_shape_index = 0; _shape_index < _shape_count; ++_shape_index) {
+			if (bPlayerOnly && _shapes[_shape_index].isPlaceholder()) {
+				continue;
+			}
 			_shapes[_shape_index].recalculate();
 			if (bRecalculateBounds) {
 				this.bounds.checkByOther(_shapes[_shape_index].bounds);
@@ -488,10 +492,25 @@
 			this.recalcInfo.recalculateBackground = false;
 		}
 		if (this.recalcInfo.recalculateSpTree) {
-			for (let i = 0; i < this.cSld.spTree.length; ++i)
-				this.cSld.spTree[i].recalculate();
+			for (let i = 0; i < this.cSld.spTree.length; ++i) {
+				if (!bPlayerOnly || !this.cSld.spTree[i].isPlaceholder())
+					this.cSld.spTree[i].recalculate();
+			}
 			this.recalcInfo.recalculateSpTree = false;
 		}
+	};
+	SlideLayout.prototype.isUsedBySlides = function () {
+		const oPresentation = Asc.editor && Asc.editor.private_GetLogicDocument();
+		const aSlides = oPresentation && oPresentation.Slides;
+		if (!aSlides) {
+			return true;
+		}
+		for (let i = 0; i < aSlides.length; ++i) {
+			if (aSlides[i].Layout === this) {
+				return true;
+			}
+		}
+		return false;
 	};
 	SlideLayout.prototype.recalculate2 = function () {
 		var _shapes = this.cSld.spTree;

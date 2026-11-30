@@ -7228,6 +7228,150 @@ CPresentation.prototype.Document_Get_AllFontNames = function () {
 };
 
 
+// Font faces the slideshow will draw: { name: style mask (1 regular, 2 italic, 4 bold, 8 bold italic) }.
+// Text runs are resolved through their style chain and the theme; anything that is not
+// plain shape text (charts, tables, SmartArt data) falls back to all styles of its fonts.
+CPresentation.prototype.getViewerFonts = function () {
+	const oFaces = {};
+	const ALL_STYLES = 0x0F;
+	const addFace = function (sName, nMask) {
+		if (sName && sName.charAt(0) !== "+") {
+			oFaces[sName] = (oFaces[sName] || 0) | nMask;
+		}
+	};
+	const addTextPr = function (oTextPr, oTheme) {
+		if (!oTextPr) {
+			return;
+		}
+		const oPr = oTextPr.Copy();
+		if (oTheme && oPr.ReplaceThemeFonts) {
+			oPr.ReplaceThemeFonts(oTheme.themeElements.fontScheme);
+		}
+		const nMask = oPr.Bold ? (oPr.Italic ? 8 : 4) : (oPr.Italic ? 2 : 1);
+		const oFonts = oPr.RFonts;
+		if (oFonts) {
+			addFace(oFonts.Ascii && oFonts.Ascii.Name, nMask);
+			addFace(oFonts.HAnsi && oFonts.HAnsi.Name, nMask);
+			addFace(oFonts.EastAsia && oFonts.EastAsia.Name, nMask);
+			addFace(oFonts.CS && oFonts.CS.Name, nMask);
+		}
+	};
+	const addAllStyles = function (oDrawing) {
+		const oNames = {};
+		if (oDrawing.getAllFonts) {
+			oDrawing.getAllFonts(oNames);
+		}
+		for (let sName in oNames) {
+			addFace(sName, ALL_STYLES);
+		}
+	};
+	const addContent = function (oContent, oTheme) {
+		if (!oContent || !oContent.Content) {
+			return;
+		}
+		for (let nPara = 0; nPara < oContent.Content.length; ++nPara) {
+			const oPara = oContent.Content[nPara];
+			if (!(oPara instanceof AscWord.Paragraph)) {
+				addAllStyles(oPara);
+				continue;
+			}
+			let bHasText = false;
+			for (let nRun = 0; nRun < oPara.Content.length; ++nRun) {
+				const oRun = oPara.Content[nRun];
+				if (oRun instanceof AscWord.ParaRun) {
+					if (!oRun.Is_Empty()) {
+						bHasText = true;
+						addTextPr(oRun.Get_CompiledPr(false), oTheme);
+					}
+				} else if (oRun && oRun.Content) {
+					bHasText = true;
+					for (let nItem = 0; nItem < oRun.Content.length; ++nItem) {
+						if (oRun.Content[nItem] instanceof AscWord.ParaRun) {
+							addTextPr(oRun.Content[nItem].Get_CompiledPr(false), oTheme);
+						}
+					}
+				}
+			}
+			const oCompiled = oPara.Get_CompiledPr2(false);
+			if (bHasText && oCompiled) {
+				// The end mark sets the last line's height; a bullet may name its own font.
+				addTextPr(oCompiled.TextPr, oTheme);
+				const oBullet = oCompiled.ParaPr && oCompiled.ParaPr.Bullet;
+				if (oBullet && oBullet.bulletFont && oBullet.bulletFont.typeface) {
+					addFace(oBullet.bulletFont.typeface, 1);
+				}
+			}
+		}
+	};
+	const addDrawings = function (aDrawings, oTheme) {
+		for (let nDrawing = 0; nDrawing < aDrawings.length; ++nDrawing) {
+			const oDrawing = aDrawings[nDrawing];
+			if (!oDrawing) {
+				continue;
+			}
+			if (oDrawing.spTree) {
+				if (oDrawing.getObjectType && oDrawing.getObjectType() === AscDFH.historyitem_type_GroupShape) {
+					addDrawings(oDrawing.spTree, oTheme);
+				} else {
+					addAllStyles(oDrawing);
+				}
+				continue;
+			}
+			if (oDrawing.getObjectType && oDrawing.getObjectType() === AscDFH.historyitem_type_Shape) {
+				addContent(oDrawing.getDocContent && oDrawing.getDocContent(), oTheme);
+				continue;
+			}
+			if (oDrawing.getObjectType && oDrawing.getObjectType() === AscDFH.historyitem_type_ImageShape) {
+				continue;
+			}
+			addAllStyles(oDrawing);
+		}
+	};
+	// Opening lays out the text of every slide, layout, master and note, drawn or not,
+	// so all of it needs its faces; only the styles it actually uses are added.
+	// A player lays out only slides and the non-placeholder shapes of the layouts and
+	// masters they use (see MasterSlide.recalculate), so it needs only their faces.
+	const bPlayerOnly = !!(this.Api && this.Api.isOnlyDemonstration);
+	const addOwner = function (oOwner, bSkipPlaceholders) {
+		if (oOwner && oOwner.cSld) {
+			let aDrawings = oOwner.cSld.spTree;
+			if (bSkipPlaceholders) {
+				aDrawings = aDrawings.filter(function (oDrawing) {
+					return oDrawing && !oDrawing.isPlaceholder();
+				});
+			}
+			addDrawings(aDrawings, oOwner.getTheme ? oOwner.getTheme() : (oOwner.Theme || null));
+		}
+	};
+	const addOwners = function (aOwners) {
+		for (let nOwner = 0; aOwners && nOwner < aOwners.length; ++nOwner) {
+			addOwner(aOwners[nOwner]);
+		}
+	};
+	addOwners(this.Slides);
+	if (bPlayerOnly) {
+		const aMasters = [];
+		for (let nSlide = 0; nSlide < this.Slides.length; ++nSlide) {
+			const oLayout = this.Slides[nSlide].Layout;
+			if (oLayout) {
+				addOwner(oLayout, true);
+				if (oLayout.Master && aMasters.indexOf(oLayout.Master) === -1) {
+					aMasters.push(oLayout.Master);
+					addOwner(oLayout.Master, true);
+				}
+			}
+		}
+		return oFaces;
+	}
+	for (let nMaster = 0; nMaster < this.slideMasters.length; ++nMaster) {
+		addOwner(this.slideMasters[nMaster]);
+		addOwners(this.slideMasters[nMaster].sldLayoutLst);
+	}
+	addOwners(this.notes);
+	addOwners(this.notesMasters);
+	return oFaces;
+};
+
 CPresentation.prototype.Get_AllImageUrls = function (aImages) {
 	if (!Array.isArray(aImages)) {
 		aImages = [];

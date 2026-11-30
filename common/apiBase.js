@@ -301,9 +301,12 @@
 		this._loadModules();
 
 		const noop = function () { };
-		AscCommon.loadChartStyles(noop, function (err) {
-			t.sendEvent("asc_onError", Asc.c_oAscError.ID.LoadingScriptError, c_oAscError.Level.NoCritical);
-		});
+		// chart style presets only feed the editor's style gallery; a player renders charts from the file's own formatting
+		if (!this.isOnlyDemonstration) {
+			AscCommon.loadChartStyles(noop, function (err) {
+				t.sendEvent("asc_onError", Asc.c_oAscError.ID.LoadingScriptError, c_oAscError.Level.NoCritical);
+			});
+		}
 		/**
 		 * Determines if an error should be handled
 		 * @param {string} errorMsg - Error message  
@@ -1381,7 +1384,7 @@
 				res = true;
 				break;
 			case c_oEditorId.Presentation:
-				res = true;
+				res = !this.isViewMode;
 				break;
 			case c_oEditorId.Visio:
 				//todo do like in presentations when the editor is ready
@@ -1486,6 +1489,16 @@
 		file.data = AscCommon.getEmpty();
 		file.bSerFormat = AscCommon.checkStreamSignature(file.data, AscCommon.c_oSerFormat.Signature);
 		this.onEndLoadFile(file);
+	};
+	// Opens a pre-converted Editor.bin without the document server; urls maps "media/<name>" to an absolute URL.
+	baseEditorsApi.prototype.asc_openDocumentFromBin = function(data, urls)
+	{
+		AscCommon.g_oDocumentUrls.init(urls || {});
+		this.ServerIdWaitComplete = true;
+		if (!this.SpellCheckApi || !this.SpellCheckApi.checkDictionary) {
+			this._coSpellCheckInit();
+		}
+		this.asc_openDocumentFromBytes(data);
 	};
 	baseEditorsApi.prototype._openDocumentEndCallback            = function()
 	{
@@ -2441,6 +2454,19 @@
 	baseEditorsApi.prototype._coSpellCheckInit                   = function()
 	{
 		var t = this;
+		if (this.isViewMode)
+		{
+			// A viewer never checks spelling: skip the engine (spell.wasm) and its dictionaries.
+			this.SpellCheckApi = {
+				log: false,
+				checkDictionary: function () { return false; },
+				spellCheck: function () {},
+				disconnect: function () {},
+				restart: function () {}
+			};
+			this.sendEvent('asc_onSpellCheckInit', []);
+			return;
+		}
 
 		if (!this.SpellCheckApi)
 		{
@@ -6382,6 +6408,7 @@
 	prot['asc_getCurrencySymbols'] = prot.asc_getCurrencySymbols;
 	prot["asc_openExternalReference"] = prot.asc_openExternalReference;
 	prot['asc_openDocumentFromBytes'] = prot.asc_openDocumentFromBytes;
+	prot['asc_openDocumentFromBin'] = prot.asc_openDocumentFromBin;
 	prot['asc_onMediaPlayerEvent'] = prot.asc_onMediaPlayerEvent;
 	prot['asc_hideMediaControl'] = prot.asc_hideMediaControl;
 	prot['asc_getInputLanguage'] = prot.asc_getInputLanguage;
